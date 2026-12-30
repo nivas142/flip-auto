@@ -2,8 +2,8 @@
 
 This is intentionally separate from the shadow runner. A 20-minute lease must
 outlive the deployed 15-minute task timeout, with Cloud Run task retries disabled.
-A request whose outcome is uncertain leaves a durable marker and blocks all later
-executions until an operator reconciles that outcome.
+Interrupted CMA submissions are held by request key. An uncertain notification
+still blocks all later executions until an operator reconciles its outcome.
 """
 from __future__ import annotations
 
@@ -15,9 +15,12 @@ import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
+
+from cloud_cma_callback import fetch_result
 
 UTC = timezone.utc
 PROJECT_ID = "flip-auto"
@@ -236,7 +239,7 @@ def validate_import_state(state: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeConfigurationError("Production state must originate from a live monitor run")
     if state.get("execution_mode", "live") != "live":
         raise RuntimeConfigurationError("Shadow tracking state cannot become production state")
-    for key in ("cma_requests", "cma_reports_processed", "cma_reports_rejected", "cma_reports_unavailable"):
+    for key in ("cma_requests", "cma_uncertain", "cma_reports_processed", "cma_reports_rejected", "cma_reports_unavailable"):
         if key in state and not isinstance(state[key], dict):
             raise RuntimeConfigurationError("Malformed production CMA tracking state")
         for request_key, record in state.get(key, {}).items():
@@ -284,6 +287,7 @@ class FirestoreLiveStore:
             else self.monotonic_clock() + EXECUTION_BUDGET_SECONDS
         )
         self._inflight: dict[str, Any] | None = None
+        self.recovered_cma_key: str | None = None
 
     @staticmethod
     def _data(snapshot: Any) -> dict[str, Any]:
@@ -331,12 +335,10 @@ class FirestoreLiveStore:
         return now
 
     def acquire(self) -> dict[str, Any]:
-        def acquire_in_transaction(transaction: Any) -> dict[str, Any]:
+        def acquire_in_transaction(transaction: Any) -> tuple[dict[str, Any], str | None]:
             data = self._data(self.document.get(transaction=transaction))
             if not data["enabled"]:
                 raise RuntimeConfigurationError("Production is disabled pending cutover verification")
-            if data.get("inflight_effect") is not None:
-                raise UnresolvedEffect("An uncertain production effect requires operator reconciliation")
             now = self.clock()
             until = data.get("lease_until")
             if data.get("lease_owner"):
@@ -345,11 +347,33 @@ class FirestoreLiveStore:
                 if until > now:
                     raise LeaseBusy("Another production execution owns the lease")
             state = self._state(data)
+            # An interrupted POST may have succeeded. Move the original key to
+            # a non-expiring hold atomically, before permitting any new work.
+            # Never perform network I/O in a retriable Firestore transaction.
+            marker = data["inflight_effect"]
+            recovered = None
+            if marker is not None:
+                if not isinstance(marker, dict) or marker.get("kind") != "cma_request":
+                    raise UnresolvedEffect("An uncertain production effect requires operator reconciliation")
+                key, started, owner = marker.get("key"), marker.get("started_at"), marker.get("owner")
+                if not (
+                    isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key)
+                    and isinstance(started, datetime) and started.tzinfo is not None and started <= now
+                    and isinstance(owner, str) and owner and data["lease_owner"] in (None, owner)
+                ):
+                    raise UnresolvedEffect("Malformed CMA journal requires operator reconciliation")
+                state.setdefault("cma_uncertain", {}).setdefault(key, started.isoformat())
+                data.update(state_json=serialize_state(state), inflight_effect=None, updated_at=now)
+                recovered = key
             data.update({"lease_owner": self.owner, "lease_until": now + timedelta(seconds=LEASE_SECONDS)})
             transaction.set(self.document, data)
-            return state
-        state = self.transact(acquire_in_transaction)
+            return state, recovered
+        state, recovered = self.transact(acquire_in_transaction)
         self._inflight = None
+        self.recovered_cma_key = recovered
+        if recovered:
+            print(f"[WARN] Held interrupted CMA request {recovered[:12]} for callback reconciliation",
+                  file=sys.stderr)
         return state
 
     def begin(self, kind: str, key: str, state: dict[str, Any]) -> None:
@@ -452,6 +476,20 @@ def run_live(config: dict[str, Any], store: FirestoreLiveStore,
     config["valuation"]["_effect_guard"] = store
     outcome = "failed"
     try:
+        # Even if the email has aged out, check the original callback once.
+        # A missing result is inconclusive. Keep the hold until processing.
+        if store.recovered_cma_key:
+            key = store.recovered_cma_key
+            valuation = config["valuation"]
+            try:
+                result_url = fetch_result(valuation["callback_base_url"], key, valuation["callback_secret"],
+                                          timeout=10)
+            except (HTTPException, OSError, ValueError):
+                result = "lookup_failed"
+            else:
+                result = "available" if result_url else "no_retained_result"
+            print(json.dumps({"event": "cma_recovery_check", "request": key[:12],
+                              "callback": result, "severity": "WARNING"}))
         result = runner(config, state)
         if store.has_inflight():
             raise UnresolvedEffect("An uncertain production effect requires operator reconciliation")
