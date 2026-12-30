@@ -130,17 +130,88 @@ class LiveEffectsTests(unittest.TestCase):
         self.assertIsNone(self.guard.inflight)
         self.assertEqual(budget, [0])
 
-    def test_cma_uncertainty_or_nonacceptance_keeps_marker(self):
+    def test_cma_uncertainty_or_nonacceptance_holds_only_that_address(self):
         for outcome in (TimeoutError("PRIVATE"), CloudCmaSubmission(False, 503)):
             with self.subTest(outcome=type(outcome).__name__):
                 self.guard = DurableGuard()
                 self.valuation_config["_effect_guard"] = self.guard
-                state = {}
+                state = {"last_run": {}}
+                budget = [2]
                 kwargs = {"side_effect": outcome} if isinstance(outcome, Exception) else {"return_value": outcome}
-                with patch.object(monitor, "request_quick_cma", **kwargs), self.assertRaises(Exception):
-                    monitor.request_cloud_cma_for_deal(self.deal, self.valuation_config, state, [1])
+                with patch.object(monitor, "request_quick_cma", **kwargs) as request, \
+                     patch("sys.stderr", new_callable=io.StringIO) as output, \
+                     patch.object(monitor, "fetch_result", return_value=None):
+                    for _ in range(2):
+                        result = monitor.request_cloud_cma_for_deal(self.deal, self.valuation_config, state, budget)
+                        self.assertEqual(result.status, "pending")
+                    request.assert_called_once()
+                self.assertNotIn("PRIVATE", output.getvalue())
+                self.assertEqual(state["last_run"]["cma_submission_uncertain"], 1)
                 self.assertEqual(state["cma_requests"], {})
-                self.assertEqual(self.guard.inflight, ("cma_request", self.key))
+                self.assertIsNone(self.guard.inflight)
+                self.assertIn(self.key, self.guard.persisted["cma_uncertain"])
+                self.assertEqual(monitor._cloud_cma_request_count_today(state), 1)
+                self.assertEqual(budget, [1])
+                other = copy.copy(self.deal)
+                other.address = "456 Other St, Mesa, AZ 85201"
+                with patch.object(monitor, "request_quick_cma", return_value=CloudCmaSubmission(True, 202)) as new:
+                    monitor.request_cloud_cma_for_deal(other, self.valuation_config, state, budget)
+                    new.assert_called_once()
+                self.assertIn(monitor.cma_address_hash(other.address), self.guard.persisted["cma_requests"])
+                self.assertEqual(budget, [0])
+
+    def test_held_key_survives_pruning_and_parser_change_until_callback_processed(self):
+        old_key = monitor.cma_address_hash(self.deal.address, parser_version=1)
+        timestamp = "2025-01-01T00:00:00+00:00"
+        state = {"cma_uncertain": {old_key: timestamp}}
+        monitor.prune_cma_state(state, self.valuation_config)
+        with patch.object(monitor, "request_quick_cma") as submit, \
+             patch.object(monitor, "fetch_result", side_effect=[TimeoutError("PRIVATE"), None, "https://report.example"]) as lookup, \
+             patch.object(monitor, "download_cloud_cma_pdf", return_value=b"pdf"), \
+             patch.object(monitor, "parse_cloud_cma_pdf", return_value={"subjectProperty": {}}), \
+             patch.object(monitor, "calculate_comp_valuation", return_value=Mock(status="complete")), \
+             patch.object(monitor, "delete_result") as delete:
+            for status in ("pending", "pending", "complete"):
+                value = monitor.request_cloud_cma_for_deal(self.deal, self.valuation_config, state, [1])
+                self.assertEqual(value.status, status)
+                self.assertEqual(lookup.call_args.args[1], old_key)
+                self.assertEqual(old_key in state["cma_uncertain"], status != "complete")
+            self.assertIn(self.key, state["cma_requests"])
+            submit.assert_not_called()
+            delete.assert_not_called()
+
+    def test_checkpoint_failure_on_timeout_still_leaves_durable_journal(self):
+        self.guard.fail_complete = True
+        with patch.object(monitor, "request_quick_cma", side_effect=TimeoutError()), \
+             self.assertRaisesRegex(RuntimeError, "Checkpoint unavailable"):
+            monitor.request_cloud_cma_for_deal(self.deal, self.valuation_config, {}, [1])
+        self.assertEqual(self.guard.inflight, ("cma_request", self.key))
+        self.assertNotIn("cma_uncertain", self.guard.persisted)
+
+    def test_timed_out_cma_allows_sheet_scan_and_unrelated_telegram_notification(self):
+        raw = build_email_bytes(
+            from_addr=monitor.FLEXMLS_SENDER, subject="Copy: Subscription Investing",
+            body="$300,000.00\n123 Private St, Mesa, AZ 85201\nActive - MLS #1000001\n",
+        )
+        config = {
+            **self.config,
+            "email": {"enabled": True, "imap_host": "imap.gmail.com", "username": "PRIVATE USER",
+                      "password": "PRIVATE PASSWORD", "cities": ["Mesa"]},
+            "gsheet": {"enabled": True}, "screening": {"enabled": True},
+            "valuation": self.valuation_config,
+        }
+        state = {}
+        with patch.object(monitor.imaplib, "IMAP4_SSL", return_value=ReadOnlyIMAP(raw)), \
+             patch.object(monitor, "request_quick_cma", side_effect=TimeoutError("PRIVATE")), \
+             patch.object(monitor, "scan_sheet", return_value=[self.item]), \
+             patch.object(monitor, "send_alert", return_value=True) as sent:
+            self.assertEqual(monitor.run_monitor(config, state), 0)
+        sent.assert_called_once()
+        self.assertEqual(state["last_run"]["cma_held"], 1)
+        self.assertEqual(state["last_run"]["sources"]["flexmls"]["cma_requested"], 0)
+        self.assertEqual(state["last_run"]["sent"], 1)
+        self.assertIsNone(self.guard.inflight)
+        self.assertEqual(self.guard.persisted["seen"], ["deal-id"])
 
     def test_live_callbacks_retained_for_complete_and_oversize_reports(self):
         complete = ValuationResult(
