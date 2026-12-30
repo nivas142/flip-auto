@@ -26,14 +26,17 @@ from email import message_from_bytes
 from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import parseaddr, parsedate_to_datetime
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 import imaplib
 import yaml
 from bs4 import BeautifulSoup
+from pypdf.errors import PdfReadError
 
 from cloud_cma import (
     CLOUD_CMA_PARSER_VERSION,
@@ -669,11 +672,33 @@ def prune_cma_state(state: dict[str, Any], valuation_cfg: dict[str, Any]) -> Non
 
 def _cloud_cma_request_count_today(state: dict[str, Any]) -> int:
     today = datetime.now(UTC).date()
+    # Charge uncertain attempts against the same daily limit as accepted work.
+    attempts = {**state.get("cma_requests", {}), **state.get("cma_uncertain", {})}
     return sum(
         1
-        for value in state.get("cma_requests", {}).values()
+        for value in attempts.values()
         if (parsed := _parse_state_timestamp(str(value))) is not None and parsed.date() == today
     )
+
+
+def _held_cma_key(address: str, state: dict[str, Any]) -> str | None:
+    held = state.get("cma_uncertain")
+    if held:
+        # A parser upgrade must not bypass a pending request for this address.
+        for version in range(CLOUD_CMA_PARSER_VERSION, 0, -1):
+            key = cma_address_hash(address, parser_version=version)
+            if key in held:
+                return key
+    return None
+
+
+def _cma_warning(state: dict[str, Any], key: str, event: str, reason: str) -> None:
+    # Never include request URLs, response bodies, addresses or exception text.
+    summary = state.get("last_run")
+    if isinstance(summary, dict):
+        count_metric(summary, event)
+    print(json.dumps({"severity": "WARNING", "event": event,
+                      "request": key[:12], "reason": reason}), file=sys.stderr)
 
 
 def request_cloud_cma_for_deal(
@@ -699,20 +724,32 @@ def request_cloud_cma_for_deal(
         return unavailable_valuation("Cloud CMA report exceeded the safe download limit")
     callback_tracking_key = request_key
     callback_request_key = request_key
-    if request_key not in requests:
+    held_key = _held_cma_key(deal.address, state)
+    if held_key:
+        callback_request_key = held_key
+    elif request_key not in requests:
         retained = _retained_cma_callback(deal.address, requests, unavailable_reports)
         if retained:
             callback_tracking_key, callback_request_key = retained
-    if callback_tracking_key in requests:
-        pdf_url = fetch_result(
-            str(valuation_cfg.get("callback_base_url") or ""),
-            callback_request_key,
-            str(valuation_cfg.get("callback_secret") or ""),
-        )
+    if held_key or callback_tracking_key in requests:
+        try:
+            pdf_url = fetch_result(
+                str(valuation_cfg.get("callback_base_url") or ""),
+                callback_request_key,
+                str(valuation_cfg.get("callback_secret") or ""),
+            )
+        except (OSError, HTTPException, ValueError) as exc:
+            if not held_key:
+                raise
+            _cma_warning(state, held_key, "cma_callback_deferred", type(exc).__name__)
+            return pending_valuation("Held CMA callback unavailable")
         if not pdf_url:
             return pending_valuation("Cloud CMA report already requested")
 
         def adopt_retained_report() -> None:
+            if held_key:
+                requests[request_key] = state["cma_uncertain"].pop(held_key)
+                return
             if callback_tracking_key == request_key:
                 return
             requests[request_key] = requests[callback_tracking_key]
@@ -735,7 +772,18 @@ def request_cloud_cma_for_deal(
             return unavailable_valuation(
                 f"Cloud CMA report exceeded the {max_report_mb} MB safe download limit"
             )
-        payload = parse_cloud_cma_pdf(pdf_bytes, requested_address=deal.address)
+        except (OSError, HTTPException, ValueError) as exc:
+            if not held_key:
+                raise
+            _cma_warning(state, held_key, "cma_report_deferred", type(exc).__name__)
+            return pending_valuation("Held CMA download unavailable")
+        try:
+            payload = parse_cloud_cma_pdf(pdf_bytes, requested_address=deal.address)
+        except (PdfReadError, ValueError) as exc:
+            if not held_key:
+                raise
+            _cma_warning(state, held_key, "cma_report_deferred", type(exc).__name__)
+            return pending_valuation("Held CMA report unreadable")
         facts = extract_deal_facts(
             address=deal.address,
             city=deal.city,
@@ -804,10 +852,7 @@ def request_cloud_cma_for_deal(
         price=deal.price,
         summary=deal.summary,
     )
-    effect_guard = valuation_cfg.get("_effect_guard")
-    if effect_guard is not None:
-        effect_guard.begin("cma_request", request_key, state)
-    submission = request_quick_cma(
+    parameters = dict(
         api_key=str(valuation_cfg.get("api_key") or ""),
         address=deal.address,
         callback_url=callback_delivery_url(
@@ -822,18 +867,35 @@ def request_cloud_cma_for_deal(
         months_back=max(1, int(round(int(valuation_cfg.get("days_old", 180)) / 30))),
         template=str(valuation_cfg.get("template") or "Web Leads"),
     )
-    if not submission.accepted:
-        if effect_guard is not None:
-            # A status alone does not prove that the provider did not enqueue
-            # work. Keep the durable marker for reconciliation, never retry it.
-            raise RuntimeError("Cloud CMA submission was not confirmed")
-        return unavailable_valuation(f"Cloud CMA request returned HTTP {submission.status_code}")
-
-    requests[request_key] = datetime.now(UTC).isoformat()
-    request_budget[0] -= 1
+    effect_guard = valuation_cfg.get("_effect_guard")
     if effect_guard is not None:
-        effect_guard.complete(state)
-    return pending_valuation("Cloud CMA report requested")
+        effect_guard.begin("cma_request", request_key, state)
+    attempted_at = datetime.now(UTC).isoformat()
+    try:
+        submission = request_quick_cma(**parameters)
+    except (OSError, HTTPException) as exc:
+        if effect_guard is None:
+            raise
+        reason = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+    else:
+        if submission.accepted:
+            requests[request_key] = attempted_at
+            request_budget[0] -= 1
+            if effect_guard is not None:
+                effect_guard.complete(state)
+            return pending_valuation("Cloud CMA report requested")
+        if effect_guard is None:
+            return unavailable_valuation(f"Cloud CMA request returned HTTP {submission.status_code}")
+        reason = f"HTTP {submission.status_code}"
+
+    # A timeout or negative response cannot prove that no work was queued.
+    # Write the per-key hold in the very same transaction that closes the
+    # journal. A failed checkpoint remains a fatal error, never a retry.
+    state.setdefault("cma_uncertain", {})[request_key] = attempted_at
+    request_budget[0] -= 1
+    _cma_warning(state, request_key, "cma_submission_uncertain", reason)
+    effect_guard.complete(state)
+    return pending_valuation("Cloud CMA submission held for confirmation")
 
 
 def normalize_list(value: Any) -> list[str]:
@@ -1350,7 +1412,11 @@ def scan_email_account(
                         )
                         valuation = unavailable_valuation(str(exc))
 
-                    count_metric(source_metrics, "cma_requested", previous_budget - request_budget[0])
+                    attempted = previous_budget - request_budget[0]
+                    held = attempted and _held_cma_key(deal.address, state) is not None
+                    count_metric(source_metrics, "cma_requested", 0 if held else attempted)
+                    if held:
+                        count_metric(source_metrics, "cma_submission_uncertain")
                     if valuation.status in {"pending", "unavailable", "complete"}:
                         count_metric(source_metrics, f"valuation_{valuation.status}")
                     # Pending requests are intentionally silent. The original
@@ -1728,10 +1794,12 @@ def run_monitor(config: dict[str, Any], state: dict[str, Any]) -> int:
         summary.setdefault("error_code", "monitor_setup")
         raise
     finally:
+        if state.get("cma_uncertain"):
+            summary["cma_held"] = len(state["cma_uncertain"])
         summary.update(finished_at=datetime.now(UTC).isoformat(), duration_ms=elapsed_ms(started))
         print(json.dumps({
             "event": "flip_auto_run_summary",
-            "severity": "ERROR" if summary["errors"] else "INFO",
+            "severity": "ERROR" if summary["errors"] else "WARNING" if summary.get("cma_held") else "INFO",
             **summary,
         }, separators=(",", ":")))
 
