@@ -120,10 +120,21 @@ class LiveParserRolloutTests(unittest.TestCase):
         self.recovery.write_bytes(b"fixture")
 
     def apply(self, commands):
-        # The production rollout pins a historical monitor. Use the test checkout here.
+        # The one-off rollout pins historical source. Use the checkout for
+        # these simulated builds without modifying the original rollout pins.
         monitor_sha = hashlib.sha256((ROOT / "monitor.py").read_bytes()).hexdigest()
-        with patch.object(rollout, "MONITOR_SHA", monitor_sha), patch.object(rollout, "verify_recovery_text"):
+        runtime_sha = hashlib.sha256((ROOT / "gcp_live_runtime.py").read_bytes()).hexdigest()
+        with (patch.object(rollout, "MONITOR_SHA", monitor_sha),
+              patch.object(rollout, "LIVE_RUNTIME_SHA", runtime_sha),
+              patch.object(rollout, "verify_recovery_text")):
             return rollout.apply(self.recovery, root=ROOT, commands=commands, output=io.StringIO())
+
+    def test_unreviewed_runtime_is_rejected_by_historical_rollout(self):
+        monitor_sha = hashlib.sha256((ROOT / "monitor.py").read_bytes()).hexdigest()
+        with (patch.object(rollout, "MONITOR_SHA", monitor_sha),
+              patch.object(rollout, "LIVE_RUNTIME_SHA", "0" * 64),
+              self.assertRaisesRegex(rollout.RolloutError, "missing or changed")):
+            rollout.reviewed_files(ROOT)
 
     def test_verified_image_only_update_keeps_scheduler_paused(self):
         commands = FakeCommands()
