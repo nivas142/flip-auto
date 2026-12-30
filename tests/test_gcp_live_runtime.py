@@ -207,7 +207,7 @@ class LiveStateTests(unittest.TestCase):
         self.assertEqual(validate_import_state(production_state()), production_state())
 
     def test_cma_tracking_requires_opaque_keys_and_aware_timestamps(self):
-        for field in ("cma_requests", "cma_reports_processed", "cma_reports_rejected"):
+        for field in ("cma_requests", "cma_uncertain", "cma_reports_processed", "cma_reports_rejected"):
             for value in ("invalid", "2026-09-29T00:00:00", "2026-09-29", 123, {}, None):
                 with self.subTest(field=field, value=value), self.assertRaises(RuntimeConfigurationError):
                     validate_import_state({**production_state(), field: {"a" * 64: value}})
@@ -313,6 +313,69 @@ class LiveStateTests(unittest.TestCase):
         self.now += timedelta(days=1)
         with self.assertRaises(UnresolvedEffect):
             self.other.acquire()
+
+    def test_interrupted_cma_moves_to_hold_only_after_lease_expires(self):
+        state = self.store.acquire()
+        key = "b" * 64
+        started = self.now.isoformat()
+        self.store.begin("cma_request", key, state)
+        before = copy.deepcopy(self.doc.data)
+        with self.assertRaises(LeaseBusy):
+            self.other.acquire()
+        self.assertEqual(self.doc.data, before)
+        self.now += timedelta(seconds=LEASE_SECONDS + 1)
+        recovered = self.other.acquire()
+        self.assertEqual(recovered, {**state, "cma_uncertain": {key: started}})
+        self.assertIsNone(self.doc.data["inflight_effect"])
+        self.assertEqual(json.loads(self.doc.data["state_json"]), recovered)
+        self.assertEqual(self.doc.data["lease_owner"], "second")
+        with self.assertRaises(LeaseLost):
+            self.store.complete(state)
+
+    def test_released_failed_cma_recovered_atomically_and_no_alert_history_lost(self):
+        key = "c" * 64
+        state = self.store.acquire()
+        self.store.begin("cma_request", key, state)
+        self.store.finish(state, outcome="failed")
+        self.now += timedelta(days=14)
+        def runner(config, next_state):
+            self.assertEqual(next_state["seen"], state["seen"])
+            self.assertEqual(next_state["cma_requests"], state["cma_requests"])
+            self.assertIn(key, next_state["cma_uncertain"])
+            self.assertIsNone(self.doc.data["inflight_effect"])
+            self.other.begin("cma_request", "d" * 64, next_state)
+            next_state["cma_requests"]["d" * 64] = self.now.isoformat()
+            self.other.complete(next_state)
+            return 0
+        self.config["valuation"].update(callback_base_url="https://example.invalid", callback_secret="PRIVATE")
+        with patch("gcp_live_runtime.fetch_result", return_value=None) as lookup, \
+             patch("builtins.print") as log:
+            self.assertEqual(run_live(self.config, self.other, runner), 0)
+        lookup.assert_called_once_with("https://example.invalid", key, "PRIVATE", timeout=10)
+        self.assertIn("no_retained_result", str(log.call_args_list))
+        self.assertNotIn("PRIVATE", str(log.call_args_list))
+        self.assertNotIn(key, str(log.call_args_list))
+        self.assertEqual(self.doc.data["last_outcome"], "success")
+        self.assertIn(key, self.store.acquire()["cma_uncertain"])
+
+    def test_invalid_journal_never_clears_and_disabled_state_is_unchanged(self):
+        for bad in ({"kind": "unknown"}, {"key": "raw-address"}, {"owner": ""},
+                    {"started_at": None}, {"started_at": self.now + timedelta(minutes=1)}):
+            self.doc.data = production_document(self.now)
+            self.doc.data["inflight_effect"] = {
+                "kind": "cma_request", "key": "b" * 64, "owner": "previous",
+                "started_at": self.now, **bad,
+            }
+            before = copy.deepcopy(self.doc.data)
+            with self.assertRaises(UnresolvedEffect):
+                self.other.acquire()
+            self.assertEqual(self.doc.data, before)
+        self.doc.data["enabled"] = False
+        self.doc.data["inflight_effect"]["started_at"] = self.now
+        before = copy.deepcopy(self.doc.data)
+        with self.assertRaises(RuntimeConfigurationError):
+            self.other.acquire()
+        self.assertEqual(self.doc.data, before)
 
     def test_pause_stops_new_effect_but_allows_completed_state_to_persist(self):
         state = self.store.acquire()

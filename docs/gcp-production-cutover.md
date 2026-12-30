@@ -266,11 +266,25 @@ execution is not part of this migration.
 
 ## Failure recovery and rollback
 
-If an external request's outcome is uncertain, the live runtime retains its
-in-flight marker and blocks further external effects. Do not erase that marker
-or retry the request blindly. Inspect the provider outcome first and reconcile
-state before continuing. A 20-minute lease outlives the 15-minute task timeout;
-wait for the existing execution/lease to end rather than forcing overlap.
+If a Telegram send is uncertain, the global journal blocks further work until
+an operator verifies delivery. Malformed journal entries also stop the job.
+Never force a lease release. The 20-minute lease outlives the 15-minute task.
+
+For a CMA submission with an uncertain outcome, the runner records the opaque
+request key and attempt time in `state_json.cma_uncertain`. It releases the
+global marker in the same Firestore transaction. If the task died mid-request,
+the next owner performs this transfer when acquiring the lease. The attempt
+counts toward the daily request limit. Other properties can proceed.
+
+A matching property uses the original callback key, including after a parser
+upgrade. A successfully processed callback retires its hold. Missing callbacks,
+including expired seven-day results, cannot prove a submission failed. The
+normal request cache expiry does not release a hold. Check the run summary's
+`cma_held` count and the redacted request prefix in logs. If provider records
+prove a submission was never accepted, an operator can remove only that hold
+under an idle, transactionally checked state. Never clear the whole journal,
+seen list or request cache. Before rolling back to a version that cannot read
+holds, pause live execution and reconcile all outstanding keys.
 
 To stop new scheduled work and disable new effects:
 
